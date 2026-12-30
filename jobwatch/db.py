@@ -7,7 +7,7 @@ Each source replaces only its own rows, so a job stays listed while any source s
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .config import DATA_DIR
 
@@ -130,16 +130,24 @@ class DB:
     def set_decision(self, key, kept, label):
         self.q("UPDATE jobs SET kept=?, label=? WHERE key=?", (int(kept), label, key))
 
-    def mark_current(self, source, keys):
-        """Replace the set of jobs that `source` currently returns."""
+    def mark_current(self, source, keys, also=()):
+        """Replace the set of jobs that `source` currently returns; `also` are listed too, without counting as seen."""
         t = now()
         with self.lock:
             self.conn.execute("DELETE FROM job_sources WHERE source=?", (source,))
-            self.conn.executemany("INSERT OR IGNORE INTO job_sources(key, source) VALUES(?,?)", [(k, source) for k in keys])
+            self.conn.executemany("INSERT OR IGNORE INTO job_sources(key, source) VALUES(?,?)",
+                                  [(k, source) for k in [*keys, *also]])
             self.conn.executemany("UPDATE jobs SET last_seen=? WHERE key=?", [(t, k) for k in keys])
             # a new job that no source returns any more no longer counts toward the red dot
             self.conn.execute(f"UPDATE jobs SET is_new=0 WHERE is_new=1 AND NOT {_CURRENT}")
             self.conn.commit()
+
+    def recent_unverified(self, days=7):
+        """Google-found jobs JobWatch couldn't verify (their Workday board refuses it), last shown by Google within
+        `days`. Google only searches the past day and no board read covers them, so they'd vanish after one scan."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        return [r["key"] for r in self.q("SELECT key FROM jobs WHERE origin='Google search' AND label LIKE 'Unverified%' "
+                                         "AND last_seen >= ?", (since,))]
 
     def drop_source(self, source):
         self.mark_current(source, [])

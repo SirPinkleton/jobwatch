@@ -151,6 +151,16 @@ class Watch(unittest.TestCase):
             pipeline.handle_hits(self.db, [hit], CFG)
         fetch.assert_called_once()
 
+    def test_unverified_search_job_stays_listed_for_a_week(self):
+        d = {"ok": False, "error": filters.WORKDAY_REFUSING}
+        self.db.insert("workday:ever:1", "u", d, {}, True, "Unverified (Workday is refusing JobWatch): open it")
+        self.db.insert("greenhouse:x:2", "u", {"ok": True}, {}, True, "Remote — US")
+        self.db.mark_current("search", [], also=self.db.recent_unverified())
+        listed = {j["key"] for j in self.db.listing(CFG)["jobs"]}
+        self.assertEqual(listed, {"workday:ever:1"})
+        self.db.q("UPDATE jobs SET last_seen='2000-01-01T00:00:00+00:00'")
+        self.assertEqual(self.db.recent_unverified(), [])
+
     def test_stale_discovered_boards(self):
         s = {"kind": "discovered", "last_match": None, "detected_at": ago(days=90)}
         self.assertTrue(watch._stale(s))

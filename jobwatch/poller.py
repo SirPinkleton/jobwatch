@@ -290,7 +290,7 @@ class Poller:
                 status["truncated"] = bool(res[2]) if len(res) > 2 else False
                 status["max_pages"] = int(cfg["search"].get("max_pages", 3))
                 keys, new = pipeline.handle_hits(self.db, hits, cfg, progress=self.set_progress)
-                self.db.mark_current("search", keys)
+                self.db.mark_current("search", keys, also=self.db.recent_unverified())
                 new_jobs += new
                 found(new)
                 if cfg.get("watch", {}).get("discover", True):
