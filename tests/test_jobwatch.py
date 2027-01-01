@@ -161,6 +161,20 @@ class Watch(unittest.TestCase):
         self.db.q("UPDATE jobs SET last_seen='2000-01-01T00:00:00+00:00'")
         self.assertEqual(self.db.recent_unverified(), [])
 
+    def test_removal_is_logged_only_when_a_job_leaves_every_list(self):
+        self.db.insert("greenhouse:x:1", "u", {"ok": True, "company": "Acme"}, {}, True, "Remote — US")
+        self.db.insert("greenhouse:x:2", "u", {"ok": True, "company": "Acme"}, {"title": "B"}, True, "Remote — US")
+        self.db.mark_current("search", ["greenhouse:x:1", "greenhouse:x:2"])
+        self.db.mark_current("watch:https://b", ["greenhouse:x:2"])
+        with self.assertLogs("jobwatch.activity") as logs:
+            self.db.mark_current("search", [])
+        self.assertEqual(len(logs.output), 1)  # job 2 is still on the board
+        self.assertIn("[removing job] (no title) (Acme) from Jobs: no longer in Google results", logs.output[0])
+
+    def test_each_posting_counts_as_first_seen_once(self):
+        self.assertEqual(self.db.first_seen(["a", "b", "a"]), ["a", "b"])
+        self.assertEqual(self.db.first_seen(["a", "c"]), ["c"])
+
     def test_stale_discovered_boards(self):
         s = {"kind": "discovered", "last_match": None, "detected_at": ago(days=90)}
         self.assertTrue(watch._stale(s))

@@ -16,6 +16,10 @@ A tray icon gets a red dot while there are new jobs you haven't clicked, marked 
 - **Filtered out** tab shows what the latest poll rejected, and why.
 - Every setting (interval, sites, terms, time window, regions, Portland-area keywords, title keywords) is in
   `config.toml`, with comments. Changes apply at the next poll.
+- `~/.local/share/jobwatch/activity.log` records, in plain English, what each scan did. Every line starts with a tag,
+  so e.g. `grep '\[removing job\]' ~/.local/share/jobwatch/activity.log` lists every job that left a list, and why.
+  Tags: `[scan]` `[search]` `[reading board]` `[refused]` `[new job]` `[matched filter]` `[failed filter]` `[skipped]`
+  `[removing job]` `[by you]` `[re-check]`.
 
 ## Watched sites (Firefox bookmarks)
 - Careers pages in the bookmark folders listed under `[watch] bookmark_folders` are watched directly. Adding or

@@ -3,7 +3,7 @@ import json
 import re
 from urllib.parse import urlparse
 
-from . import enrich, filters
+from . import activity, enrich, filters
 
 
 # A careers-site page counts as a job posting only if its address identifies a single job:
@@ -55,6 +55,12 @@ def _company(ats, ident):
     return ats, (ident.split("|")[1] if ats == "workday" else ident).lower()
 
 
+def _verdict(title, company, origin, kept, label):
+    activity.log("new job", f"{activity.job(title, company)[:-1]}, via {origin})" if company
+                 else f"{title} (via {origin})")
+    activity.log("matched filter" if kept else "failed filter", f"{title}: {label}")
+
+
 def handle_hits(db, hits, cfg, origin="Google search", keep_pages=False, progress=None):
     """Store each hit's job (fetching details for unseen ones). Returns (keys seen, newly kept jobs).
 
@@ -73,6 +79,7 @@ def handle_hits(db, hits, cfg, origin="Google search", keep_pages=False, progres
             progress("Checking search results", i, len(hits))
         b = discover.board_of(hit)
         if b and _company(*b) in blocked:  # its jobs stay out, however they're found
+            activity.log("skipped", f"{hit.get('title')}: {discover.board_id(*b)} is blocked")
             continue
         if enrich.is_wrapper(hit["url"]):
             # A Google redirect to a company JobWatch already reads directly: its board read will find the job,
@@ -103,6 +110,7 @@ def handle_hits(db, hits, cfg, origin="Google search", keep_pages=False, progres
                      "error": filters.WORKDAY_REFUSING}
                 kept, label = filters.evaluate(d, hit, cfg)
                 db.insert(key, hit["url"], d, hit, kept, label, origin=origin)
+                _verdict(d["title"] or hit.get("title"), tenant, origin, kept, label)
                 if kept:
                     new_jobs.append({"title": d["title"] or hit.get("title"), "company": tenant, "label": label})
                 continue
@@ -111,6 +119,7 @@ def handle_hits(db, hits, cfg, origin="Google search", keep_pages=False, progres
                 "error": "careers-site page; its date and location can't be read"}
             kept, label = filters.evaluate(d, hit, cfg)
             db.insert(key, hit["url"], d, hit, kept, label, origin=origin)
+            _verdict(d.get("title") or hit.get("title"), d.get("company"), origin, kept, label)
             if kept:
                 new_jobs.append({"title": d.get("title") or hit.get("title"), "company": d.get("company"),
                                  "label": label})
@@ -121,4 +130,6 @@ def handle_hits(db, hits, cfg, origin="Google search", keep_pages=False, progres
                 d = enrich.fetch(p)  # transient failure last time: retry
                 kept, label = filters.evaluate(d, hit, cfg)
                 db.update_details(key, d, kept, label)
+                activity.log("matched filter" if kept else "failed filter",
+                             f"{row['title']}: {label} (details retried; they failed last time)")
     return seen_keys, new_jobs

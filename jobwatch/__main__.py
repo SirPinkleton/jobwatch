@@ -89,6 +89,8 @@ def run():
         open_browser(cfg, port)
         return
 
+    from . import activity
+    activity.setup()
     from .db import DB
     from .poller import Poller
     from . import tray, web

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import requests
 
-from . import config, discover, enrich, filters, pipeline, search, watch
+from . import activity, config, discover, enrich, filters, pipeline, search, watch
 from .db import now
 
 
@@ -196,6 +196,8 @@ class Poller:
         slot = last_slot(cfg)
         done_at = self.db.get_meta("last_scan_at") or 0
         if self.manual or (slot is not None and not covered(cfg, slot, done_at)):
+            late = slot is not None and (datetime.now().astimezone() - slot).total_seconds() > 600
+            self.scan_why = "by you" if self.manual else f"{'catch-up for' if late else 'scheduled'} {slot:%H:%M}"
             self.manual = False
             started = time.time()
             self.poll_once()
@@ -218,6 +220,7 @@ class Poller:
         resume = paused_until(cfg)
         if resume is None or self.manual:  # "Poll now" works even during quiet hours
             self.paused_until = None
+            self.scan_why = "by you" if self.manual else f"every {interval / 60:g} min"
             self.poll_once()
             wait = interval
         else:
@@ -273,6 +276,9 @@ class Poller:
         cfg, cfg_err = config.load()
         status = {"at": now(), "error": cfg_err, "query": None, "results": 0, "new": 0, "watch": None}
         new_jobs = []
+        began = time.time()
+        activity.log("scan", f"started ({getattr(self, 'scan_why', None) or 'by you'})")
+        self.scan_why = None
         self.progress = {"since": time.time()}
         self.notifier = Notifier(self.on_new)
 
@@ -287,6 +293,7 @@ class Poller:
                 res = self.search_fn(cfg)
                 query, hits = res[0], res[1]
                 status["query"], status["results"] = query, len(hits)
+                activity.log("search", f"Google search: {len(hits)} results")
                 status["truncated"] = bool(res[2]) if len(res) > 2 else False
                 status["max_pages"] = int(cfg["search"].get("max_pages", 3))
                 keys, new = pipeline.handle_hits(self.db, hits, cfg, progress=self.set_progress)
@@ -297,7 +304,9 @@ class Poller:
                     discover.add_candidates(self.db, hits)
             except search.SearchError as e:
                 status["error"] = str(e)
+                activity.log("search", f"Google search failed: {e}")
             except requests.RequestException as e:  # offline, e.g. just woken from sleep
+                activity.log("search", f"Google search failed: offline ({type(e).__name__})")
                 status["offline"] = True
                 status["error"] = f"Couldn't reach Serper ({type(e).__name__}). It will try again in a few minutes."
             if cfg.get("watch", {}).get("enabled", True):
@@ -319,6 +328,9 @@ class Poller:
                     self.db.set_meta("serper_history", hist + [[time.time(), b]])
             status["new"] = len(new_jobs)
             self.db.set_meta("last_poll", status)
+            err = status.get("error") or (status.get("watch") or {}).get("error")
+            activity.log("scan", f"done in {(time.time() - began) / 60:.0f} min: {len(new_jobs)} new on Jobs"
+                                 + (f" (error: {err})" if err else ""))
             parts = self.progress.get("parts") or []
             if parts and not status.get("offline"):  # this scan's timings weight the next scan's progress bar
                 ends = [b for _, b in parts[1:]] + [time.time()]
@@ -333,13 +345,21 @@ class Poller:
         fp = config.filter_fingerprint(cfg)
         if self.db.get_meta("filter_fp") == fp:
             return
+        checked = changed = 0
         for r in self.db.all_with_details():
             if (r["label"] or "").startswith("Posted "):  # was too old when found; keep it out
                 continue
+            checked += 1
             d, hit = json.loads(r["details"] or "{}"), json.loads(r["hit"] or "{}")
             # Board rows rejected on title were never age-checked: without this, changing keywords would
             # flood the list with everything already open when the board was first read.
             never_aged = not r["kept"] and not (r["origin"] or "").startswith("Google")
             kept, label = filters.evaluate(d, hit, cfg, check_age=never_aged)
+            if (bool(kept), label) != (bool(r["kept"]), r["label"]):
+                changed += 1
+                where = lambda k: "Jobs" if k else "Filtered out"
+                activity.log("re-check", f"{activity.job(r['title'], r['company'])}: {where(r['kept'])} → "
+                                         f"{where(kept)}: {label}")
             self.db.set_decision(r["key"], kept, label)
+        activity.log("re-check", f"settings changed: re-checked {checked} jobs, {changed} changed")
         self.db.set_meta("filter_fp", fp)

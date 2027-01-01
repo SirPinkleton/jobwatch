@@ -11,7 +11,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
-from . import ats, boards, bookmarks, config, discover, enrich, filters, pacer, pipeline, search
+from . import activity, ats, boards, bookmarks, config, discover, enrich, filters, pacer, pipeline, search
 from .db import now
 
 REDETECT_DAYS = 7
@@ -104,12 +104,14 @@ def _record_failure(db, srcs, err, offline, max_rest=168):
             rests[s["url"]] = n
             hours = min(float(max_rest), 2 ** (n - 1))
             rest = f"{hours / 24:.0f} days" if hours >= 48 else f"{hours:.0f} h"
+            activity.log("refused", f"{s['title']} ({err}): resting it {rest}")
             db.update_source(s["url"], error=f"The site is refusing requests (too many); resting it {rest}",
                              skip_until=(datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="seconds"))
         db.set_meta("rate_limited", rests)
     elif not offline:
         for s in srcs:
             fails = (s["fail_count"] or 0) + 1
+            activity.log("refused", f"{s['title']} failed ({err})" + ("; paused for a day" if fails >= 3 else ""))
             db.update_source(s["url"], error=err, fail_count=fails,
                              skip_until=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec="seconds")
                              if fails >= 3 else None)
@@ -285,6 +287,7 @@ def import_workday(cfg, db, host, site, posts, details=None, on_new=None):
     db.set_meta("rate_limited", rests)
     for url, fields in keep.items():
         db.update_source(url, **fields)
+    activity.log("reading board", f"Read by hand: {tenant} ({site}): {len(jobs)} jobs, {len(new)} new matching")
     return {"ok": True, "message": f"Read {len(jobs)} jobs from {tenant}: {len(new)} new matching."}
 
 
@@ -298,14 +301,27 @@ def _store(cfg, db, board, srcs, jobs, status):
     origin = f"{first['title'][:40]} ({boards.LABELS[board_ats]})"
     jobs = [j for j in jobs if j.get("key") and j.get("url")]
     matches = {j["key"] for j in jobs if not filters.title_reason(j["title"], cfg)}
+    first_time = set(db.first_seen(j["key"] for j in jobs))
+    activity.log("reading board", f"{first['title']} ({boards.LABELS[board_ats]}): {len(jobs)} jobs, "
+                                  f"{len(jobs) - len(first_time)} already seen, {len(first_time)} new")
+
+    def verdict(j, kept, label):  # each posting is logged once, the first time a read sees it
+        if j["key"] in first_time:
+            activity.log("new job", activity.job(j["title"], j.get("company") or first["title"]))
+            activity.log("matched filter" if kept else "failed filter", f"{j['title']}: {label}")
     recent = any(j["key"] in matches and filters._age_ok(j.get("posted"), 30 * 24)[0] for j in jobs)
     wanted = [j for j in jobs if j["key"] in matches] if only_found else jobs
+    for j in jobs:
+        if j["key"] not in matches and only_found:  # not stored at all
+            verdict(j, False, filters.title_reason(j["title"], cfg))
     existing = db.existing_keys(j["key"] for j in wanted)
     unverified = db.unverified_keys(matches & existing)
     new_jobs, stored = [], set(existing)
     for j in wanted:
         key = j["key"]
         if key in stored and key not in unverified:
+            row = db.get(key)
+            verdict(j, row["kept"], f"{row['label']} (already found: {row['origin']})")
             continue
         hit = {"url": j["url"], "title": j["title"], "source": origin}
         too_old = not filters._age_ok(j.get("posted"), cfg["filter"].get("max_posting_age_hours", 0))[0]
@@ -315,8 +331,11 @@ def _store(cfg, db, board, srcs, jobs, status):
             j = boards.complete(board_ats, ident, j)
             if j.get("partial"):  # details didn't load: no verdict yet, retry at the next read
                 status["retry"] = status.get("retry", 0) + 1
+                if key in first_time:  # log it when it does get a verdict
+                    db.q("DELETE FROM seen_postings WHERE key=?", (key,))
                 continue
         kept, label = filters.evaluate(j, hit, cfg)
+        verdict(j, kept, label)
         if key in unverified:  # found earlier through Google, when its details couldn't be read
             was_shown = bool(db.get(key)["kept"])
             db.update_details(key, j, kept, label)
@@ -388,11 +407,11 @@ def run(cfg, db, progress=None, on_new=None):
     for s in readable:
         bid = discover.board_id(s["ats"], s["ident"])
         if bid in blocked:
-            db.drop_source("watch:" + s["url"])
+            db.drop_source("watch:" + s["url"], why="board blocked")
         elif s["kind"] == "discovered" and bid in bookmarked:
-            db.remove_source(s["url"])  # now covered by a bookmark or a pasted link
+            db.remove_source(s["url"], why="board is now read through your bookmark")  # or a pasted link
         elif _stale(s):
-            db.remove_source(s["url"])
+            db.remove_source(s["url"], why="board dropped: no matching jobs lately")
         elif _due(s, cfg):
             due.append(s)
     new_jobs += read_sources(cfg, db, due, status, progress, on_new)
@@ -445,12 +464,15 @@ def _fallback(cfg, db, unreadable, progress=lambda *a, **k: None):
         info = {}
         try:
             got = search.search_serper(q, {**s, "max_pages": max_pages}, info)
+            activity.log("search", f"Google search of unreadable sites, batch {i // SITES_PER_QUERY + 1} of {batches}: "
+                                   f"{len(got)} results")
             hits += got
             queries += 1
             pages += info.get("pages", 1)
             truncated += bool(info.get("truncated"))
         except Exception as e:
             errors.append(str(e)[:120])
+            activity.log("search", f"Google search of unreadable sites, batch {i // SITES_PER_QUERY + 1} failed: {e}")
     if cfg["watch"].get("discover", True):
         discover.add_candidates(db, hits)
     keys, new = pipeline.handle_hits(db, hits, cfg, origin="Google (watched sites)", keep_pages=True, progress=progress)

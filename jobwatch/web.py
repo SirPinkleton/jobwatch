@@ -5,7 +5,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
-from . import config, discover, search, watch
+from . import activity, config, discover, search, watch
 
 
 def make_server(port, db, poller, on_change):
@@ -67,14 +67,14 @@ def make_server(port, db, poller, on_change):
                         poller.read_now(src)
                     return self._send(200, json.dumps({"ok": bool(src), "message": msg}))
                 if parts[1] == "unwatch":
-                    db.remove_source(str(body.get("url", "")))
+                    db.remove_source(str(body.get("url", "")), why="you stopped watching the board")
                 else:
                     bid, on = str(body.get("id", "")).lower(), bool(body.get("on"))
                     discover.set_blocked(db, bid, on)
                     if on:
                         for r in db.sources():
                             if r["ats"] and discover.board_id(r["ats"], r["ident"]) == bid:
-                                db.drop_source("watch:" + r["url"])
+                                db.drop_source("watch:" + r["url"], why="you blocked the board")
                     else:  # bring an unblocked board's jobs back without waiting for its next read
                         for r in db.sources():
                             if r["ats"] and discover.board_id(r["ats"], r["ident"]) == bid:
@@ -118,6 +118,11 @@ def make_server(port, db, poller, on_change):
                     db.set_clicked(key)
                 elif action in ("applied", "dismissed", "active"):
                     db.set_status(key, action)
+                    j = db.get(key)
+                    if j:
+                        to = {"applied": "Applied", "dismissed": "Not interested",
+                              "active": "Jobs" if j["kept"] else "Filtered out"}[action]
+                        activity.log("by you", f"{activity.job(j['title'], j['company'])} → {to}")
                 else:
                     return self._send(400, '{"error":"bad action"}')
                 on_change()

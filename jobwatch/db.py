@@ -9,6 +9,7 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
+from . import activity
 from .config import DATA_DIR
 
 SCHEMA = """
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     origin TEXT            -- where it was first found, e.g. "Google search" or "Epic Games (Greenhouse)"
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS seen_postings (key TEXT PRIMARY KEY);  -- every posting key ever read, for the activity log
 CREATE TABLE IF NOT EXISTS job_sources (
     key TEXT NOT NULL,
     source TEXT NOT NULL,
@@ -97,6 +99,20 @@ class DB:
     def set_meta(self, k, v):
         self.q("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))
 
+    def first_seen(self, keys):
+        """The keys never seen before (in order), now recorded as seen."""
+        keys = list(dict.fromkeys(keys))
+        with self.lock:
+            known = set()
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                known |= {r[0] for r in self.conn.execute(
+                    f"SELECT key FROM seen_postings WHERE key IN ({','.join('?' * len(chunk))})", chunk)}
+            new = [k for k in keys if k not in known]
+            self.conn.executemany("INSERT OR IGNORE INTO seen_postings(key) VALUES(?)", [(k,) for k in new])
+            self.conn.commit()
+        return new
+
     # ---- jobs ----
     def get(self, key):
         r = self.q("SELECT * FROM jobs WHERE key=?", (key,))
@@ -130,10 +146,12 @@ class DB:
     def set_decision(self, key, kept, label):
         self.q("UPDATE jobs SET kept=?, label=? WHERE key=?", (int(kept), label, key))
 
-    def mark_current(self, source, keys, also=()):
-        """Replace the set of jobs that `source` currently returns; `also` are listed too, without counting as seen."""
+    def mark_current(self, source, keys, also=(), why=None):
+        """Replace the set of jobs that `source` currently returns; `also` are listed too, without counting as seen.
+        Jobs this leaves with no source at all drop off their list, and the activity log says why."""
         t = now()
         with self.lock:
+            before = {r[0] for r in self.conn.execute("SELECT key FROM job_sources WHERE source=?", (source,))}
             self.conn.execute("DELETE FROM job_sources WHERE source=?", (source,))
             self.conn.executemany("INSERT OR IGNORE INTO job_sources(key, source) VALUES(?,?)",
                                   [(k, source) for k in [*keys, *also]])
@@ -141,6 +159,20 @@ class DB:
             # a new job that no source returns any more no longer counts toward the red dot
             self.conn.execute(f"UPDATE jobs SET is_new=0 WHERE is_new=1 AND NOT {_CURRENT}")
             self.conn.commit()
+            gone = list(before - set(keys) - set(also))
+            rows = [r for i in range(0, len(gone), 500) for r in self.conn.execute(
+                f"SELECT title, company, kept, label FROM jobs WHERE key IN ({','.join('?' * len(gone[i:i + 500]))}) "
+                f"AND status='active' AND NOT {_CURRENT}", gone[i:i + 500])]
+            if rows and not why and source.startswith("watch:"):
+                r = self.conn.execute("SELECT title FROM sources WHERE url=?", (source[6:],)).fetchone()
+                why = f"{r[0] if r else source[6:]} no longer lists it"
+        for r in rows:
+            reason = why or ("7-day hold for unverified jobs ended"
+                             if source == "search" and (r["label"] or "").startswith("Unverified")
+                             else {"search": "no longer in Google results",
+                                   "fallback": "no longer in the Google search of unreadable sites"}.get(source, source))
+            activity.log("removing job", f"{activity.job(r['title'], r['company'])} from "
+                                         f"{'Jobs' if r['kept'] else 'Filtered out'}: {reason}")
 
     def recent_unverified(self, days=7):
         """Google-found jobs JobWatch couldn't verify (their Workday board refuses it), last shown by Google within
@@ -149,8 +181,8 @@ class DB:
         return [r["key"] for r in self.q("SELECT key FROM jobs WHERE origin='Google search' AND label LIKE 'Unverified%' "
                                          "AND last_seen >= ?", (since,))]
 
-    def drop_source(self, source):
-        self.mark_current(source, [])
+    def drop_source(self, source, why=None):
+        self.mark_current(source, [], why=why)
 
     def set_status(self, key, status):
         self.q("UPDATE jobs SET status=?, is_new=0 WHERE key=?", (status, key))
@@ -162,7 +194,7 @@ class DB:
         return self.q(f"SELECT COUNT(*) n FROM jobs WHERE is_new=1 AND kept=1 AND status='active' AND {_CURRENT}")[0]["n"]
 
     def all_with_details(self):
-        return [dict(r) for r in self.q("SELECT key, details, hit, label, kept, origin FROM jobs")]
+        return [dict(r) for r in self.q("SELECT key, title, company, details, hit, label, kept, origin FROM jobs")]
 
     def listing(self, cfg=None):
         cols = "key,url,title,company,location,label,posted,status,is_new,clicked,first_seen,last_seen,origin"
@@ -244,6 +276,6 @@ class DB:
                   fail_count=0, skip_until=NULL, error=NULL""",
                (url, kind, title, ats, ident, how, now(), kind))
 
-    def remove_source(self, url):
+    def remove_source(self, url, why="board no longer watched"):
         self.q("DELETE FROM sources WHERE url=? AND kind<>'bookmark'", (url,))
-        self.mark_current("watch:" + url, [])
+        self.mark_current("watch:" + url, [], why=why)
